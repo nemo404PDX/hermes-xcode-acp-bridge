@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Relay ACP between Xcode's pipes and a raw PTY running Hermes."""
+import errno
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import subprocess
+import sys
+from threading import Event, Lock, Thread
+import tty
+
+
+SESSION_METHODS = ('session/new', 'session/load', 'session/resume', 'session/fork')
+VISIBLE_METHODS = (*SESSION_METHODS, 'initialize', 'session/prompt',
+                   'session/request_permission', 'session/update', 'session/cancel')
+
+
+class BridgeTerminated(Exception):
+    """Unwind the relay on SIGTERM so the Hermes child is reaped."""
+
+
+def debug(message):
+    if os.environ.get('HERMES_ACP_BRIDGE_DEBUG') == '1':
+        print(f'hermes-acp-bridge: {message}', file=sys.stderr, flush=True)
+
+
+def find_hermes():
+    override = os.environ.get('HERMES_ACP_HERMES')
+    if override:
+        path = Path(override).expanduser()
+        if path.is_absolute() and path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+        raise OSError('HERMES_ACP_HERMES must point to an absolute, executable Hermes launcher')
+    managed = Path.home() / '.local' / 'bin' / 'hermes'
+    if managed.is_file() and os.access(managed, os.X_OK):
+        return str(managed)
+    executable = shutil.which('hermes')
+    if executable:
+        return os.path.abspath(executable)
+    raise OSError('Hermes not found; install it or set HERMES_ACP_HERMES')
+
+
+def frames(fd, client_closed=None):
+    """Split incremental reads at ACP's newline boundary, without re-encoding."""
+    pending = bytearray()
+    while True:
+        if client_closed is not None and not select.select([fd], [], [], 0.1)[0]:
+            if client_closed.is_set():
+                return
+            continue
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError as exc:
+            # Some platforms signal EOF on a PTY master with EIO instead of b''.
+            if client_closed is not None and exc.errno == errno.EIO:
+                return
+            raise
+        if not chunk:
+            return
+        start = 0
+        while (end := chunk.find(b'\n', start)) != -1:
+            pending.extend(chunk[start:end + 1])
+            yield bytes(pending)
+            pending.clear()
+            start = end + 1
+        pending.extend(chunk[start:])
+
+
+def write_frame(fd, data):
+    remaining = memoryview(data)
+    while remaining:
+        sent = os.write(fd, remaining)
+        if not sent:
+            raise OSError('write returned no bytes')
+        remaining = remaining[sent:]
+
+
+def parse(raw):
+    try:
+        msg = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(msg, dict) and msg.get('jsonrpc') == '2.0':
+        return msg
+    return None
+
+
+def rpc_id(value):
+    # Opposite directions are independent; this key is used only to match
+    # replies to session requests that originated at the client.
+    if isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool)):
+        return value
+    return None
+
+
+class Sessions:
+    def __init__(self):
+        self.lock = Lock()
+        self.pending: set[str | int] = set()
+        self.confirmed: set[str] = set()
+        self.unknown_session = False
+
+    def to_hermes(self, msg, raw):
+        method = msg.get('method')
+        params = msg.get('params')
+        request_id = rpc_id(msg.get('id'))
+        with self.lock:
+            if method in SESSION_METHODS and request_id is not None:
+                self.pending.add(request_id)
+            if (method == 'session/prompt' and isinstance(params, dict)
+                    and 'sessionId' not in params and len(self.confirmed) == 1
+                    and not self.pending and not self.unknown_session):
+                # Only fill in the omission when this connection is unambiguous.
+                params['sessionId'] = next(iter(self.confirmed))
+                debug('filled missing session/prompt sessionId')
+                return json.dumps(msg, ensure_ascii=True).encode() + b'\n'
+        return raw
+
+    def from_hermes(self, msg):
+        request_id = rpc_id(msg.get('id'))
+        if request_id is None or 'method' in msg or not ('result' in msg or 'error' in msg):
+            return
+        with self.lock:
+            if request_id not in self.pending:
+                return
+            self.pending.discard(request_id)
+            if 'error' in msg:
+                return
+            result = msg.get('result')
+            session_id = result.get('sessionId') if isinstance(result, dict) else None
+            if not isinstance(session_id, str) or not session_id:
+                meta = result.get('_meta') if isinstance(result, dict) else None
+                hermes = meta.get('hermes') if isinstance(meta, dict) else None
+                session_id = hermes.get('acpSessionId') if isinstance(hermes, dict) else None
+            if isinstance(session_id, str) and session_id:
+                self.confirmed.add(session_id)
+            else:
+                # A successful resume can create a different session. Do not
+                # fall back to the requested ID or any earlier confirmed ID.
+                self.unknown_session = True
+
+
+def describe(direction, msg, raw):
+    method = msg.get('method')
+    label = method if method in VISIBLE_METHODS else ('request/notification' if 'method' in msg else 'reply')
+    debug(f'{direction} {label}, {len(raw)} bytes')
+
+
+def relay(master, agent):
+    sessions = Sessions()
+    client_closed = Event()
+    write_failed = Event()
+
+    def read_client():
+        try:
+            for raw in frames(sys.stdin.fileno()):
+                msg = parse(raw)
+                if msg is not None:
+                    describe('client -> Hermes', msg, raw)
+                    raw = sessions.to_hermes(msg, raw)
+                write_frame(master, raw)
+        except OSError:
+            write_failed.set()
+        finally:
+            client_closed.set()
+
+    # Read and write concurrently so a large prompt and simultaneous agent
+    # updates cannot block each other on the PTY's small kernel buffers.
+    Thread(target=read_client, daemon=True).start()
+    try:
+        for raw in frames(master, client_closed):
+            msg = parse(raw)
+            if msg is None:
+                debug('ignored non-ACP output on Hermes stdout')
+                continue
+            sessions.from_hermes(msg)
+            describe('Hermes -> client', msg, raw)
+            # Includes agent requests, notifications and replies. Do not
+            # classify agent requests as client echoes: the PTY is in raw mode.
+            write_frame(sys.stdout.fileno(), raw)
+    except BrokenPipeError:
+        return 0  # Xcode closed its output pipe.
+    if write_failed.is_set():
+        code = agent.poll()
+        return code if code is not None and code >= 0 else 1
+    if client_closed.is_set() and agent.poll() is None:
+        return 0  # Client disconnected while the agent was still running.
+    try:
+        return agent.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        return 1
+
+
+def main():
+    terminating = False
+    relaying = False
+
+    def stop(_signum, _frame):
+        nonlocal terminating
+        first_signal = not terminating
+        terminating = True
+        if relaying and first_signal:
+            raise BridgeTerminated
+
+    signal.signal(signal.SIGTERM, stop)
+    master, slave = os.openpty()
+    try:
+        tty.setraw(slave)
+        env = os.environ.copy()
+        env.pop('PYTHONPATH', None)  # Don't shadow packages in the managed install.
+        env.pop('HERMES_ACP_BRIDGE_DEBUG', None)
+        agent = subprocess.Popen([find_hermes(), 'acp', *sys.argv[1:]],
+                                 stdin=slave, stdout=slave, env=env)
+    except OSError as exc:
+        os.close(master)
+        print(f'hermes-acp-bridge: {exc}', file=sys.stderr)
+        return 1
+    finally:
+        os.close(slave)
+    try:
+        relaying = True
+        if terminating:
+            return 128 + signal.SIGTERM
+        return relay(master, agent)
+    except BridgeTerminated:
+        return 128 + signal.SIGTERM
+    finally:
+        relaying = False
+        os.close(master)
+        if agent.poll() is None:
+            agent.terminate()
+            try:
+                agent.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                agent.kill()
+                agent.wait()
+
+
+if __name__ == '__main__':
+    sys.exit(main())
